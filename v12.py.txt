@@ -1,0 +1,418 @@
+import streamlit as st
+import ccxt
+import pandas as pd
+import numpy as np
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from threading import Semaphore
+import logging
+import time
+
+# =========================================================
+# SMART SCANNER V12 INSTITUTIONAL ENTRY ENGINE
+# =========================================================
+
+st.set_page_config(
+    page_title="SMART SCANNER V12 INSTITUTIONAL",
+    layout="wide"
+)
+
+# =========================================================
+# CONFIG
+# =========================================================
+
+CONFIG = {
+    'NUM_COINS': 40,
+    'MAX_WORKERS': 6,
+    'RSI_PERIOD': 14,
+    'ATR_PERIOD': 14,
+    'VOL_MULTIPLIER': 2.0,
+    'CACHE_TTL': 120
+}
+
+# =========================================================
+# LOGGING
+# =========================================================
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+# =========================================================
+# BINANCE
+# =========================================================
+
+exchange = ccxt.binance({
+    'enableRateLimit': True,
+    'rateLimit': 120,
+    'options': {
+        'defaultType': 'spot'
+    }
+})
+
+rate_semaphore = Semaphore(5)
+
+# =========================================================
+# FETCH ENGINE
+# =========================================================
+
+def safe_fetch_ohlcv(symbol, timeframe='1h', limit=200, retries=3):
+    for attempt in range(retries):
+        try:
+            with rate_semaphore:
+                return exchange.fetch_ohlcv(symbol, timeframe, limit=limit)
+
+        except ccxt.RateLimitExceeded:
+            time.sleep(2 ** attempt)
+
+        except Exception as e:
+            logger.error(f"{symbol} error: {e}")
+            time.sleep(1)
+
+    return None
+
+
+@st.cache_data(ttl=CONFIG['CACHE_TTL'])
+def get_top_coins(limit=40):
+    tickers = exchange.fetch_tickers()
+    markets = exchange.load_markets()
+
+    pairs = [
+        s for s in markets
+        if s.endswith('/USDT')
+        and markets[s].get('active', True)
+    ]
+
+    ranked = sorted(
+        pairs,
+        key=lambda s: tickers.get(s, {}).get('quoteVolume', 0),
+        reverse=True
+    )
+
+    return ranked[:limit]
+
+# =========================================================
+# INDICATORS
+# =========================================================
+
+def compute_rsi(close, period=14):
+    delta = close.diff()
+    gain = delta.clip(lower=0)
+    loss = -delta.clip(upper=0)
+    avg_gain = gain.ewm(alpha=1 / period, adjust=False).mean()
+    avg_loss = loss.ewm(alpha=1 / period, adjust=False).mean()
+    rs = avg_gain / avg_loss.replace(0, np.nan)
+    return (100 - (100 / (1 + rs))).fillna(50)
+
+def compute_atr(df, period=14):
+    hl = df['high'] - df['low']
+    hc = np.abs(df['high'] - df['close'].shift())
+    lc = np.abs(df['low'] - df['close'].shift())
+    tr = pd.concat([hl, hc, lc], axis=1).max(axis=1)
+    return tr.ewm(alpha=1 / period, adjust=False).mean()
+
+def compute_vwap(df):
+    tp = (df['high'] + df['low'] + df['close']) / 3
+    return (tp * df['volume']).cumsum() / df['volume'].cumsum()
+
+def compute_emas(df):
+    df['ema20'] = df['close'].ewm(span=20).mean()
+    df['ema50'] = df['close'].ewm(span=50).mean()
+    df['ema200'] = df['close'].ewm(span=200).mean()
+    return df
+
+def detect_regime(df):
+    ema200 = df['ema200']
+    slope = ema200.diff(20).iloc[-1]
+    price = df['close'].iloc[-1]
+    if price > ema200.iloc[-1] and slope > 0:
+        return 'BULL'
+    elif price < ema200.iloc[-1] and slope < 0:
+        return 'BEAR'
+    return 'SIDEWAYS'
+
+def detect_trend(df):
+    bull = df['ema20'].iloc[-1] > df['ema50'].iloc[-1] > df['ema200'].iloc[-1]
+    bear = df['ema20'].iloc[-1] < df['ema50'].iloc[-1] < df['ema200'].iloc[-1]
+    return bull, bear
+
+def detect_compression(df):
+    atr = df['atr']
+    return atr.iloc[-1] < atr.rolling(50).mean().iloc[-1] * 0.7
+
+def detect_breakout(df):
+    resistance = df['high'].rolling(20).max().shift(1)
+    return df['close'].iloc[-1] > resistance.iloc[-1]
+
+def detect_volume_expansion(df):
+    vol_ma = df['volume'].rolling(20).mean()
+    ratio = df['volume'].iloc[-1] / vol_ma.iloc[-1]
+    return ratio > 2.0, ratio
+
+def detect_liquidity_sweep(df):
+    highs = df['high'].rolling(20).max().shift(1)
+    lows = df['low'].rolling(20).min().shift(1)
+    sweep_high = df['high'].iloc[-1] > highs.iloc[-1] and df['close'].iloc[-1] < highs.iloc[-1]
+    sweep_low = df['low'].iloc[-1] < lows.iloc[-1] and df['close'].iloc[-1] > lows.iloc[-1]
+    return sweep_high, sweep_low
+
+def compute_relative_strength(coin_df, btc_df, period=20):
+    coin_ret = coin_df['close'].iloc[-1] / coin_df['close'].iloc[-period] - 1
+    btc_ret = btc_df['close'].iloc[-1] / btc_df['close'].iloc[-period] - 1
+    return coin_ret - btc_ret
+
+# =========================================================
+# ENTRY ENGINE (NOVO)
+# =========================================================
+
+def compute_entry_engine(df, data):
+    contexto = 0
+    trigger = 0
+
+    close = df['close'].iloc[-1]
+    prev_close = df['close'].iloc[-2]
+
+    # CONTEXTO
+    if data['regime'] == 'BULL':
+        contexto += 20
+    elif data['regime'] == 'SIDEWAYS':
+        contexto += 10
+
+    if data['trend_bullish']:
+        contexto += 15
+
+    if data['relative_strength'] > 0:
+        contexto += 10
+
+    if data['compression']:
+        contexto += 5
+
+    # TRIGGER
+    vwap_reclaim = prev_close < df['vwap'].iloc[-2] and close > df['vwap'].iloc[-1]
+    if vwap_reclaim:
+        trigger += 20
+
+    if data['volume_expansion']:
+        trigger += 10
+
+    if data['breakout']:
+        trigger += 10
+
+    if data['sweep_low']:
+        trigger += 5
+
+    instant_mom = (close - df['open'].iloc[-1]) / df['open'].iloc[-1]
+    if instant_mom > 0.004:
+        trigger += 5
+
+    candle_range = df['high'].iloc[-1] - df['low'].iloc[-1]
+    if candle_range > df['atr'].iloc[-1] * 0.7:
+        trigger += 5
+
+    entry_signal = "NO TRADE"
+    if contexto >= 30 and trigger >= 30:
+        entry_signal = "BUY SETUP"
+
+    return contexto, trigger, entry_signal
+
+# =========================================================
+# SCANNER ENGINE
+# =========================================================
+
+btc_raw = safe_fetch_ohlcv('BTC/USDT', '1h', 200)
+btc_df = pd.DataFrame(btc_raw, columns=['timestamp','open','high','low','close','volume'])
+
+def scan_coin(symbol):
+    try:
+        raw = safe_fetch_ohlcv(symbol, '1h', 200)
+        if raw is None:
+            return None
+
+        df = pd.DataFrame(raw, columns=['timestamp','open','high','low','close','volume'])
+        df['timestamp'] = pd.to_datetime(df['timestamp'], unit='ms')
+
+        df['rsi'] = compute_rsi(df['close'])
+        df['atr'] = compute_atr(df)
+        df['vwap'] = compute_vwap(df)
+        df = compute_emas(df)
+
+        trend_bullish, trend_bearish = detect_trend(df)
+        regime = detect_regime(df)
+        compression = detect_compression(df)
+        breakout = detect_breakout(df)
+        volume_expansion, vol_ratio = detect_volume_expansion(df)
+        sweep_high, sweep_low = detect_liquidity_sweep(df)
+        relative_strength = compute_relative_strength(df, btc_df)
+
+        price_change = (df['close'].iloc[-1] - df['close'].iloc[-5]) / df['close'].iloc[-5] * 100
+
+        data = {
+            'symbol': symbol,
+            'rsi': df['rsi'].iloc[-1],
+            'trend_bullish': trend_bullish,
+            'trend_bearish': trend_bearish,
+            'compression': compression,
+            'breakout': breakout,
+            'volume_expansion': volume_expansion,
+            'relative_strength': relative_strength,
+            'price_change': price_change,
+            'sweep_high': sweep_high,
+            'sweep_low': sweep_low,
+            'regime': regime,
+            'vol_ratio': vol_ratio,
+            'price': df['close'].iloc[-1],
+            'df': df
+        }
+
+        contexto, trigger, entry = compute_entry_engine(df, data)
+        data['contexto'] = contexto
+        data['trigger'] = trigger
+        data['entry'] = entry
+
+        return data
+
+    except Exception as e:
+        logger.error(f"Scan error {symbol}: {e}")
+        return None
+
+# =========================================================
+# UI
+# =========================================================
+
+st.title("🧠 SMART SCANNER V12 INSTITUTIONAL ENTRY ENGINE")
+st.markdown("### Institutional Momentum + Liquidity + Entry Trigger Scanner")
+
+col1, col2, col3 = st.columns(3)
+
+with col1:
+    coin_limit = st.slider("Coins", 10, 100, CONFIG['NUM_COINS'])
+
+with col2:
+    workers = st.slider("Workers", 1, 12, CONFIG['MAX_WORKERS'])
+
+with col3:
+    auto_refresh = st.checkbox("Auto Refresh")
+
+if st.button("🚀 RUN INSTITUTIONAL SCAN"):
+
+    coins = get_top_coins(coin_limit)
+    results = []
+    progress = st.progress(0)
+
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = {executor.submit(scan_coin, coin): coin for coin in coins}
+        total = len(futures)
+
+        for idx, future in enumerate(as_completed(futures)):
+            result = future.result()
+            if result:
+                results.append(result)
+            progress.progress((idx + 1) / total)
+
+    results = sorted(results, key=lambda x: x['trigger'], reverse=True)
+    st.session_state['results'] = results
+
+# =========================================================
+# DISPLAY
+# =========================================================
+
+if 'results' in st.session_state:
+
+    results = st.session_state['results']
+
+    st.subheader("🏆 Institutional Ranking")
+
+    display = pd.DataFrame([
+        {
+            'Symbol': r['symbol'],
+            'Contexto': r['contexto'],
+            'Trigger': r['trigger'],
+            'Entry': r['entry'],
+            'Regime': r['regime'],
+            'RSI': round(r['rsi'], 2),
+            'Relative Strength': round(r['relative_strength'], 4),
+            'Vol Ratio': round(r['vol_ratio'], 2),
+            'Breakout': 'YES' if r['breakout'] else 'NO',
+            'Compression': 'YES' if r['compression'] else 'NO'
+        }
+        for r in results
+    ])
+
+    st.dataframe(display, use_container_width=True)
+
+    # =====================================================
+    # TOP 10
+    # =====================================================
+
+    st.subheader("🔥 TOP 10 INSTITUTIONAL SETUPS")
+
+    for r in results[:10]:
+
+        with st.expander(f"{r['symbol']} | ENTRY: {r['entry']} | CONTEXTO {r['contexto']} | TRIGGER {r['trigger']}"):
+
+            metric1, metric2, metric3, metric4 = st.columns(4)
+
+            metric1.metric("Contexto", r['contexto'])
+            metric2.metric("Trigger", r['trigger'])
+            metric3.metric("Entry Signal", r['entry'])
+            metric4.metric("Regime", r['regime'])
+
+            df = r['df'].tail(120)
+
+            fig = make_subplots(
+                rows=3,
+                cols=1,
+                shared_xaxes=True,
+                vertical_spacing=0.03,
+                row_heights=[0.6, 0.2, 0.2]
+            )
+
+            fig.add_trace(go.Candlestick(
+                x=df['timestamp'],
+                open=df['open'],
+                high=df['high'],
+                low=df['low'],
+                close=df['close'],
+                name='Price'
+            ), row=1, col=1)
+
+            fig.add_trace(go.Scatter(x=df['timestamp'], y=df['ema20'], name='EMA20'), row=1, col=1)
+            fig.add_trace(go.Scatter(x=df['timestamp'], y=df['ema50'], name='EMA50'), row=1, col=1)
+            fig.add_trace(go.Scatter(x=df['timestamp'], y=df['ema200'], name='EMA200'), row=1, col=1)
+            fig.add_trace(go.Scatter(x=df['timestamp'], y=df['vwap'], name='VWAP'), row=1, col=1)
+
+            colors = np.where(df['close'] >= df['open'], 'green', 'red')
+            fig.add_trace(go.Bar(x=df['timestamp'], y=df['volume'], marker_color=colors), row=2, col=1)
+
+            fig.add_trace(go.Scatter(x=df['timestamp'], y=df['rsi'], name='RSI'), row=3, col=1)
+            fig.add_hline(y=70, line_dash='dash', line_color='red', row=3, col=1)
+            fig.add_hline(y=30, line_dash='dash', line_color='green', row=3, col=1)
+
+            fig.update_layout(height=700, xaxis_rangeslider_visible=False, showlegend=False)
+
+            st.plotly_chart(fig, use_container_width=True)
+
+            st.markdown("### Institutional Signals")
+
+            signals = []
+
+            if r['trend_bullish']:
+                signals.append("✅ Bullish Trend")
+
+            if r['breakout']:
+                signals.append("🚀 Breakout")
+
+            if r['compression']:
+                signals.append("⚡ Volatility Compression")
+
+            if r['volume_expansion']:
+                signals.append("📈 Volume Expansion")
+
+            if r['sweep_low']:
+                signals.append("🧲 Liquidity Sweep")
+
+            for s in signals:
+                st.write(s)
+
+st.markdown('---')
+st.caption('SMART SCANNER V12 | Institutional Entry Engine | Momentum + Liquidity + VWAP Reclaim')
